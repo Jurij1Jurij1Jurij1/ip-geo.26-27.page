@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="sl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CSV Pregledovalnik</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            margin: 2rem;
+            background-color: #f9fafb;
+            color: #111827;
+        }
+        .controls {
+            margin-bottom: 1.5rem;
+            display: flex;
+            gap: 1rem;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        input[type="file"], input[type="text"], select {
+            padding: 0.5rem;
+            border: 1px solid #d1d5db;
+            border-radius: 0.375rem;
+            background: white;
+        }
+        .table-container {
+            overflow-x: auto;
+            background: white;
+            border-radius: 0.5rem;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            text-align: left;
+            font-size: 0.875rem;
+        }
+        th, td {
+            padding: 0.75rem 1rem;
+            border-bottom: 1px solid #e5e7eb;
+        }
+        th {
+            background-color: #f3f4f6;
+            font-weight: 600;
+            position: sticky;
+            top: 0;
+        }
+        tr:hover {
+            background-color: #f9fafb;
+        }
+        #stats {
+            font-size: 0.875rem;
+            color: #6b7280;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="controls">
+        <input type="file" id="csvFileInput" accept=".csv, text/csv">
+        <select id="delimiterSelect" title="Ločilo">
+            <option value="auto">Samodejno ločilo (, ali ;)</option>
+            <option value=",">Vejica (,)</option>
+            <option value=";">Podpičje (;)</option>
+            <option value="\t">Tabulator</option>
+        </select>
+        <input type="text" id="searchInput" placeholder="Išči po tabeli..." disabled>
+        <span id="stats"></span>
+    </div>
+
+    <div class="table-container">
+        <table id="csvTable"></table>
+    </div>
+
+    <script>
+        const fileInput = document.getElementById('csvFileInput');
+        const delimiterSelect = document.getElementById('delimiterSelect');
+        const searchInput = document.getElementById('searchInput');
+        const table = document.getElementById('csvTable');
+        const stats = document.getElementById('stats');
+
+        let parsedData = [];
+
+        fileInput.addEventListener('change', handleFile);
+        delimiterSelect.addEventListener('change', () => {
+            if (fileInput.files.length) handleFile();
+        });
+        searchInput.addEventListener('input', filterTable);
+
+        function handleFile() {
+            const file = fileInput.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const text = e.target.result;
+                const delimiter = delimiterSelect.value === 'auto' 
+                    ? detectDelimiter(text) 
+                    : (delimiterSelect.value === '\\t' ? '\t' : delimiterSelect.value);
+                
+                parsedData = parseCSV(text, delimiter);
+                renderTable(parsedData);
+                searchInput.disabled = false;
+                searchInput.value = '';
+            };
+            reader.readAsText(file);
+        }
+
+        function detectDelimiter(text) {
+            const firstLine = text.split(/\r?\n/)[0] || '';
+            const semicolons = (firstLine.match(/;/g) || []).length;
+            const commas = (firstLine.match(/,/g) || []).length;
+            return semicolons > commas ? ';' : ',';
+        }
+
+        // Razčlenjevalnik, ki pravilno upošteva narekovaje in prelome vrstic znotraj celic
+        function parseCSV(text, delimiter) {
+            const rows = [];
+            let currentRow = [];
+            let currentCell = '';
+            let insideQuotes = false;
+
+            for (let i = 0; i < text.length; i++) {
+                const char = text[i];
+                const nextChar = text[i + 1];
+
+                if (char === '"') {
+                    if (insideQuotes && nextChar === '"') {
+                        currentCell += '"';
+                        i++;
+                    } else {
+                        insideQuotes = !insideQuotes;
+                    }
+                } else if (char === delimiter && !insideQuotes) {
+                    currentRow.push(currentCell.trim());
+                    currentCell = '';
+                } else if ((char === '\n' || (char === '\r' && nextChar === '\n')) && !insideQuotes) {
+                    if (char === '\r') i++;
+                    currentRow.push(currentCell.trim());
+                    if (currentRow.some(cell => cell !== '')) rows.push(currentRow);
+                    currentRow = [];
+                    currentCell = '';
+                } else {
+                    currentCell += char;
+                }
+            }
+            if (currentCell !== '' || currentRow.length > 0) {
+                currentRow.push(currentCell.trim());
+                if (currentRow.some(cell => cell !== '')) rows.push(currentRow);
+            }
+            return rows;
+        }
+
+        function renderTable(data) {
+            table.innerHTML = '';
+            if (data.length === 0) {
+                stats.textContent = 'Prazna datoteka.';
+                return;
+            }
+
+            const thead = document.createElement('thead');
+            const headerRow = document.createElement('tr');
+            data[0].forEach(headerText => {
+                const th = document.createElement('th');
+                th.textContent = headerText;
+                headerRow.appendChild(th);
+            });
+            thead.appendChild(headerRow);
+            table.appendChild(thead);
+
+            const tbody = document.createElement('tbody');
+            for (let i = 1; i < data.length; i++) {
+                const tr = document.createElement('tr');
+                data[0].forEach((_, colIndex) => {
+                    const td = document.createElement('td');
+                    td.textContent = data[i][colIndex] || '';
+                    tr.appendChild(td);
+                });
+                tbody.appendChild(tr);
+            }
+            table.appendChild(tbody);
+            stats.textContent = `Vrstic: ${data.length - 1}`;
+        }
+
+        function filterTable() {
+            const query = searchInput.value.toLowerCase();
+            if (!query) {
+                renderTable(parsedData);
+                return;
+            }
+            const filtered = [parsedData[0]];
+            for (let i = 1; i < parsedData.length; i++) {
+                if (parsedData[i].some(cell => cell.toLowerCase().includes(query))) {
+                    filtered.push(parsedData[i]);
+                }
+            }
+            renderTable(filtered);
+        }
+    </script>
+</body>
+</html>
