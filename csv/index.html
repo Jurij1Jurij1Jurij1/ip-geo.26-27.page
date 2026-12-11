@@ -26,6 +26,7 @@
         }
         .table-container {
             overflow-x: auto;
+            max-height: 80vh;
             background: white;
             border-radius: 0.5rem;
             box-shadow: 0 1px 3px rgba(0,0,0,0.1);
@@ -39,12 +40,14 @@
         th, td {
             padding: 0.75rem 1rem;
             border-bottom: 1px solid #e5e7eb;
+            white-space: nowrap;
         }
         th {
             background-color: #f3f4f6;
             font-weight: 600;
             position: sticky;
             top: 0;
+            z-index: 1;
         }
         tr:hover {
             background-color: #f9fafb;
@@ -60,7 +63,7 @@
     <div class="controls">
         <input type="file" id="csvFileInput" accept=".csv, text/csv">
         <select id="delimiterSelect" title="Ločilo">
-            <option value="auto">Samodejno ločilo (, ali ;)</option>
+            <option value="auto">Samodejno ločilo (, ; ali Tab)</option>
             <option value=",">Vejica (,)</option>
             <option value=";">Podpičje (;)</option>
             <option value="\t">Tabulator</option>
@@ -88,33 +91,91 @@
         });
         searchInput.addEventListener('input', filterTable);
 
+        function decodeBuffer(buffer) {
+            const bytes = new Uint8Array(buffer);
+            if (bytes.length >= 2) {
+                if (bytes[0] === 0xFF && bytes[1] === 0xFE) {
+                    return new TextDecoder('utf-16le').decode(buffer);
+                }
+                if (bytes[0] === 0xFE && bytes[1] === 0xFF) {
+                    return new TextDecoder('utf-16be').decode(buffer);
+                }
+            }
+            if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+                return new TextDecoder('utf-8').decode(buffer);
+            }
+
+            // Hevristika za UTF-16LE / UTF-16BE brez BOM (npr. Weathercloud izvozi)
+            const sampleLen = Math.min(bytes.length, 200);
+            let oddZeros = 0;
+            let evenZeros = 0;
+            for (let i = 0; i < sampleLen; i++) {
+                if (bytes[i] === 0x00) {
+                    if (i % 2 === 1) oddZeros++;
+                    else evenZeros++;
+                }
+            }
+            if (oddZeros > sampleLen * 0.2) {
+                return new TextDecoder('utf-16le').decode(buffer);
+            }
+            if (evenZeros > sampleLen * 0.2) {
+                return new TextDecoder('utf-16be').decode(buffer);
+            }
+
+            // Poskusi strogi UTF-8; ob napaki (npr. Windows-1250 šumniki) preklopi na windows-1250
+            try {
+                return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+            } catch (err) {
+                return new TextDecoder('windows-1250').decode(buffer);
+            }
+        }
+
         function handleFile() {
             const file = fileInput.files[0];
             if (!file) return;
 
             const reader = new FileReader();
             reader.onload = function(e) {
-                const text = e.target.result;
-                const delimiter = delimiterSelect.value === 'auto' 
-                    ? detectDelimiter(text) 
+                const rawText = decodeBuffer(e.target.result);
+                const text = rawText.replace(/\uFEFF/g, '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n');
+
+                const delimiter = delimiterSelect.value === 'auto'
+                    ? detectDelimiter(text)
                     : (delimiterSelect.value === '\\t' ? '\t' : delimiterSelect.value);
-                
+
                 parsedData = parseCSV(text, delimiter);
                 renderTable(parsedData);
                 searchInput.disabled = false;
                 searchInput.value = '';
             };
-            reader.readAsText(file);
+            reader.readAsArrayBuffer(file);
         }
 
         function detectDelimiter(text) {
-            const firstLine = text.split(/\r?\n/)[0] || '';
-            const semicolons = (firstLine.match(/;/g) || []).length;
-            const commas = (firstLine.match(/,/g) || []).length;
-            return semicolons > commas ? ';' : ',';
+            const lines = text.split('\n').filter(line => line.trim() !== '').slice(0, 10);
+            const candidates = [';', ',', '\t'];
+            let bestDelimiter = ',';
+            let bestScore = -1;
+
+            for (const delim of candidates) {
+                const counts = lines.map(line => {
+                    let count = 0;
+                    let inQuotes = false;
+                    for (let i = 0; i < line.length; i++) {
+                        if (line[i] === '"') inQuotes = !inQuotes;
+                        else if (line[i] === delim && !inQuotes) count++;
+                    }
+                    return count;
+                });
+                const total = counts.reduce((a, b) => a + b, 0);
+                if (total > bestScore) {
+                    bestScore = total;
+                    bestDelimiter = delim;
+                }
+            }
+            return bestDelimiter;
         }
 
-        // Razčlenjevalnik, ki pravilno upošteva narekovaje in prelome vrstic znotraj celic
         function parseCSV(text, delimiter) {
             const rows = [];
             let currentRow = [];
@@ -135,8 +196,7 @@
                 } else if (char === delimiter && !insideQuotes) {
                     currentRow.push(currentCell.trim());
                     currentCell = '';
-                } else if ((char === '\n' || (char === '\r' && nextChar === '\n')) && !insideQuotes) {
-                    if (char === '\r') i++;
+                } else if (char === '\n' && !insideQuotes) {
                     currentRow.push(currentCell.trim());
                     if (currentRow.some(cell => cell !== '')) rows.push(currentRow);
                     currentRow = [];
@@ -159,26 +219,40 @@
                 return;
             }
 
+            // Obreži odvečne prazne stolpce na desni, če ima vrstica več podpičij kot glava
+            const headerLen = data[0].length;
+            let maxCols = headerLen;
+            for (let i = 1; i < data.length; i++) {
+                for (let j = data[i].length - 1; j >= maxCols; j--) {
+                    if (data[i][j] !== '') {
+                        maxCols = j + 1;
+                        break;
+                    }
+                }
+            }
+
             const thead = document.createElement('thead');
             const headerRow = document.createElement('tr');
-            data[0].forEach(headerText => {
+            for (let colIndex = 0; colIndex < maxCols; colIndex++) {
                 const th = document.createElement('th');
-                th.textContent = headerText;
+                th.textContent = data[0][colIndex] || `Stolpec ${colIndex + 1}`;
                 headerRow.appendChild(th);
-            });
+            }
             thead.appendChild(headerRow);
             table.appendChild(thead);
 
             const tbody = document.createElement('tbody');
+            const fragment = document.createDocumentFragment();
             for (let i = 1; i < data.length; i++) {
                 const tr = document.createElement('tr');
-                data[0].forEach((_, colIndex) => {
+                for (let colIndex = 0; colIndex < maxCols; colIndex++) {
                     const td = document.createElement('td');
                     td.textContent = data[i][colIndex] || '';
                     tr.appendChild(td);
-                });
-                tbody.appendChild(tr);
+                }
+                fragment.appendChild(tr);
             }
+            tbody.appendChild(fragment);
             table.appendChild(tbody);
             stats.textContent = `Vrstic: ${data.length - 1}`;
         }
